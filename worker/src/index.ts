@@ -54,6 +54,7 @@ import { handleAdmin, AdminContext } from "./admin.js";
 import { fireAlert, ALERT } from "./alerts.js";
 import { doStubFetch } from "./do-util.js";
 import { BODY_CAP, readJsonBounded } from "./body.js";
+import { parseReadBurst, updateReadBurst, READ_BURST_WINDOW_MS } from "./readburst.js";
 
 export { ProjectWriterDO, AuditLogDO, SchedulerDO };
 
@@ -394,15 +395,25 @@ async function countDenyBurst(ctx: ExecutionContext, env: Env, principalId: stri
   }
 }
 
-/** countReadBurst, A2 (value-read burst): principal başına 10 dk penceresinde ≥50 anahtar okuması. */
-async function countReadBurst(ctx: ExecutionContext, env: Env, principalId: string, keys: number): Promise<void> {
+/**
+ * countReadBurst, A2 (value-read burst): per principal and 10-minute window, the distinct
+ * keys and projects read (src/readburst.ts has the thresholds and why). Best-effort: KV is
+ * eventually consistent and two concurrent reads can drop each other's names, so the count
+ * can only come out low, never fire on less than the threshold.
+ */
+async function countReadBurst(ctx: ExecutionContext, env: Env, principalId: string, project: string, keys: string[]): Promise<void> {
   try {
-    const window = Math.floor(Date.now() / 600_000);
-    const key = `readburst:${principalId}:${window}`;
-    const before = parseInt((await env.RATE.get(key)) ?? "0", 10) || 0;
-    const after = before + keys;
-    await env.RATE.put(key, String(after), { expirationTtl: 1200 });
-    if (before < 50 && after >= 50) fireAlert(ctx, env, ALERT.A2, `value-read burst by ${principalId}`, { principal: principalId, count: after });
+    const window = Math.floor(Date.now() / READ_BURST_WINDOW_MS);
+    const key = `readburst2:${principalId}:${window}`;
+    const { next, fire } = updateReadBurst(parseReadBurst(await env.RATE.get(key)), project, keys);
+    await env.RATE.put(key, JSON.stringify(next), { expirationTtl: 1200 });
+    if (fire) {
+      fireAlert(ctx, env, ALERT.A2, `value-read burst by ${principalId}`, {
+        principal: principalId,
+        distinct_keys: next.keys.length,
+        projects: next.projects.length,
+      });
+    }
   } catch {
     // best-effort
   }
@@ -869,7 +880,7 @@ async function handleRead(
     fireAlert(ctx, env, ALERT.A8, "audit DO unavailable on plaintext read", { project });
     return jsonError(HTTP.MISCONFIGURED, "AUDIT_UNAVAILABLE", "audit unavailable — plaintext refused");
   }
-  await countReadBurst(ctx, env, rctx.authz.id, keys.length);
+  await countReadBurst(ctx, env, rctx.authz.id, project, keys);
   // A11 alert-on-read: plaintext GERÇEKTEN döndürülüyor (audit ack'lendi) —
   // sentinel eşleşmeleri şimdi alarmlanır (anahtar ADI loglanır, değer asla).
   alertSentinelReads(ctx, env, rctx.authz.id, keys);
