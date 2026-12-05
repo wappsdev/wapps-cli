@@ -5,6 +5,7 @@
 // sınırlı-kayıp caveat R18). Bu dosya yalnızca DO'ya RPC yapar; zincir mantığı DO'da.
 
 import { doStubFetch } from "./do-util.js";
+import type { ReadBurstFired } from "./readburst.js";
 
 export const AUDIT_DO_NAME = "__audit__";
 export const GENESIS_HASH = "0".repeat(64);
@@ -94,14 +95,20 @@ export async function auditAppendBatch(
   ns: DurableObjectNamespace,
   rows: AuditRow[],
   opts?: { batchCounter?: number; idempotencyKey?: string; requestId?: string },
-): Promise<void> {
-  if (rows.length === 0) return;
+): Promise<{ readBurst?: ReadBurstFired }> {
+  if (rows.length === 0) return {};
   const res = await doStubFetch(makeAuditStub(ns), "https://audit/append-batch", {
     method: "POST",
     headers: { "content-type": "application/json" },
     body: JSON.stringify({ rows, batchCounter: opts?.batchCounter, idempotencyKey: opts?.idempotencyKey, requestId: opts?.requestId }),
   });
   if (!res.ok) throw new AuditAppendError("append-batch", res.status);
+  try {
+    const ack = (await res.json()) as { readBurst?: ReadBurstFired };
+    return ack.readBurst ? { readBurst: ack.readBurst } : {};
+  } catch {
+    return {};
+  }
 }
 
 /**

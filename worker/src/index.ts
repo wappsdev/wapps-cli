@@ -54,7 +54,6 @@ import { handleAdmin, AdminContext } from "./admin.js";
 import { fireAlert, ALERT } from "./alerts.js";
 import { doStubFetch } from "./do-util.js";
 import { BODY_CAP, readJsonBounded } from "./body.js";
-import { parseReadBurst, updateReadBurst, READ_BURST_WINDOW_MS } from "./readburst.js";
 
 export { ProjectWriterDO, AuditLogDO, SchedulerDO };
 
@@ -392,30 +391,6 @@ async function countDenyBurst(ctx: ExecutionContext, env: Env, principalId: stri
     if (n === 10) fireAlert(ctx, env, ALERT.A1, `denial spike by ${principalId}`, { principal: principalId, count: n });
   } catch {
     // sayaç best-effort; alert = tespit
-  }
-}
-
-/**
- * countReadBurst, A2 (value-read burst): per principal and 10-minute window, the distinct
- * keys and projects read (src/readburst.ts has the thresholds and why). Best-effort: KV is
- * eventually consistent and two concurrent reads can drop each other's names, so the count
- * can only come out low, never fire on less than the threshold.
- */
-async function countReadBurst(ctx: ExecutionContext, env: Env, principalId: string, project: string, keys: string[]): Promise<void> {
-  try {
-    const window = Math.floor(Date.now() / READ_BURST_WINDOW_MS);
-    const key = `readburst2:${principalId}:${window}`;
-    const { next, fire } = updateReadBurst(parseReadBurst(await env.RATE.get(key)), project, keys);
-    await env.RATE.put(key, JSON.stringify(next), { expirationTtl: 1200 });
-    if (fire) {
-      fireAlert(ctx, env, ALERT.A2, `value-read burst by ${principalId}`, {
-        principal: principalId,
-        distinct_keys: next.keys.length,
-        projects: next.projects.length,
-      });
-    }
-  } catch {
-    // best-effort
   }
 }
 
@@ -872,15 +847,24 @@ async function handleRead(
     cf_ray: rayOf(request),
     token_jti: rctx.principal.kind === "machine" ? rctx.principal.jti : null,
   }));
+  let readBurst: Awaited<ReturnType<typeof auditAppendBatch>>["readBurst"];
   try {
     // One id per read attempt: doStubFetch retries of this call reuse it, so a retry
     // after the DO committed is deduped instead of logging the read twice.
-    await auditAppendBatch(env.AUDIT_LOG, rows, { requestId: crypto.randomUUID() });
+    ({ readBurst } = await auditAppendBatch(env.AUDIT_LOG, rows, { requestId: crypto.randomUUID() }));
   } catch {
     fireAlert(ctx, env, ALERT.A8, "audit DO unavailable on plaintext read", { project });
     return jsonError(HTTP.MISCONFIGURED, "AUDIT_UNAVAILABLE", "audit unavailable — plaintext refused");
   }
-  await countReadBurst(ctx, env, rctx.authz.id, project, keys);
+  // A2: the audit DO counted the distinct keys and projects of this window atomically
+  // (src/readburst.ts); it says so on the batch that first crosses a threshold.
+  if (readBurst) {
+    fireAlert(ctx, env, ALERT.A2, `value-read burst by ${readBurst.principal}`, {
+      principal: readBurst.principal,
+      distinct_keys: readBurst.distinctKeys,
+      projects: readBurst.projects,
+    });
+  }
   // A11 alert-on-read: plaintext GERÇEKTEN döndürülüyor (audit ack'lendi) —
   // sentinel eşleşmeleri şimdi alarmlanır (anahtar ADI loglanır, değer asla).
   alertSentinelReads(ctx, env, rctx.authz.id, keys);

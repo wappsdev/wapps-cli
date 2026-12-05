@@ -43,6 +43,7 @@ import {
   escrowRetryMs,
   EscrowAlert,
 } from "./escrow.js";
+import { updateReadBurst, READ_BURST_WINDOW_MS, READ_BURST_KEY_PREFIX, type ReadBurstState, type ReadBurstFired } from "./readburst.js";
 
 interface DOEnv extends EscrowEnv, BrokerAlertEnv {
   AUDIT_DB: D1Database;
@@ -296,14 +297,46 @@ export class AuditLogDO {
 
   /** appendBatch appends many rows in one exclusive turn. Batch idempotency (§6.4 bulk
    * outcome recovery): a repeated key dedups the WHOLE batch (no doubled per-key rows). */
-  private async appendBatch(rows: AuditRow[], batchCounter: number | undefined, ids: { idempotencyKey?: string; requestId?: string }): Promise<{ appended: number; seq: number; hash: string; deduped?: boolean }> {
+  private async appendBatch(rows: AuditRow[], batchCounter: number | undefined, ids: { idempotencyKey?: string; requestId?: string }): Promise<{ appended: number; seq: number; hash: string; deduped?: boolean; readBurst?: ReadBurstFired }> {
     await ensureSchema(this.db);
     // Ingest liveness (A8 backlog/silence, §6.5): last batch time + counter.
     const ingest: Record<string, unknown> = { [INGEST_TS_KEY]: new Date().toISOString() };
     if (typeof batchCounter === "number") ingest[INGEST_COUNTER_KEY] = batchCounter;
     const r = await this.appendAt(await this.recover(), rows, ids, ingest);
     if (r.deduped) return { appended: 0, seq: r.head.seq, hash: r.head.hash, deduped: true };
-    return { appended: rows.length, seq: r.head.seq, hash: r.head.hash };
+    const readBurst = await this.countReads(rows);
+    return readBurst ? { appended: rows.length, seq: r.head.seq, hash: r.head.hash, readBurst } : { appended: rows.length, seq: r.head.seq, hash: r.head.hash };
+  }
+
+  /** countReads, A2: adds the batch's allowed value reads to their principal's 10-minute
+   * window (src/readburst.ts). It runs inside the exclusive append turn, so concurrent reads
+   * cannot drop each other's names. One storage key per principal; a new window replaces the
+   * old one. Best-effort: a storage error never fails the append. */
+  private async countReads(rows: AuditRow[]): Promise<ReadBurstFired | undefined> {
+    try {
+      const reads = rows.filter((r) => r.decision === "allow" && (r.verb === "value.read" || r.verb === "value.read.bulk") && r.project && r.key);
+      if (reads.length === 0) return undefined;
+      const window = Math.floor(Date.now() / READ_BURST_WINDOW_MS);
+      let fired: ReadBurstFired | undefined;
+      const byPrincipal = new Map<string, AuditRow[]>();
+      for (const r of reads) byPrincipal.set(r.principal, [...(byPrincipal.get(r.principal) ?? []), r]);
+      for (const [principal, list] of byPrincipal) {
+        const key = `${READ_BURST_KEY_PREFIX}${principal}`;
+        const stored = await this.ctx.storage.get<{ window: number; state: ReadBurstState }>(key);
+        let state: ReadBurstState = stored && stored.window === window ? stored.state : { keys: [], projects: [] };
+        let fire = false;
+        for (const r of list) {
+          const u = updateReadBurst(state, r.project as string, [r.key as string]);
+          fire ||= u.fire;
+          state = u.next;
+        }
+        await this.ctx.storage.put(key, { window, state });
+        if (fire) fired = { principal, distinctKeys: state.keys.length, projects: state.projects.length };
+      }
+      return fired;
+    } catch {
+      return undefined;
+    }
   }
 
   /** appendAt runs one append after `base` (which recover() returned): dedup, intent,

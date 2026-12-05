@@ -12,6 +12,15 @@
 export const READ_BURST_WINDOW_MS = 600_000;
 export const READ_BURST_DISTINCT_KEYS = 300;
 export const READ_BURST_PROJECTS = 16;
+/** The audit DO's storage key of a principal's current window (one key per principal). */
+export const READ_BURST_KEY_PREFIX = "readburst:";
+
+/** What the audit DO answers when a batch first crosses a threshold in its window. */
+export interface ReadBurstFired {
+  principal: string;
+  distinctKeys: number;
+  projects: number;
+}
 
 /** What one window has seen so far: distinct `project/key` names and distinct projects. */
 export interface ReadBurstState {
@@ -23,19 +32,6 @@ export interface ReadBurstUpdate {
   next: ReadBurstState;
   /** True only on the read that first crosses a threshold in this window. */
   fire: boolean;
-}
-
-/** Parses a stored window; anything unreadable counts as an empty window. */
-export function parseReadBurst(raw: string | null): ReadBurstState {
-  if (raw === null) return { keys: [], projects: [] };
-  try {
-    const v = JSON.parse(raw) as Partial<ReadBurstState>;
-    const keys = Array.isArray(v.keys) ? v.keys.filter((k): k is string => typeof k === "string") : [];
-    const projects = Array.isArray(v.projects) ? v.projects.filter((p): p is string => typeof p === "string") : [];
-    return { keys, projects };
-  } catch {
-    return { keys: [], projects: [] };
-  }
 }
 
 function crossed(state: ReadBurstState): boolean {
